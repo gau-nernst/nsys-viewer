@@ -57,7 +57,8 @@ app.innerHTML = `
               </span>
             </div>
             <div class="toolbar-group toolbar-right">
-              <label id="fold-toggle" class="fold-toggle hidden" title="One track for the side streams of CUDA graphs launched on each stream"><input id="fold-graph-sides" type="checkbox" checked /> Fold graph side streams</label>
+              <div id="view-mode" class="view-mode" role="group" aria-label="Default view"><button type="button" data-mode="gpu" title="One All streams track per GPU">Per GPU</button><button type="button" data-mode="stream" title="Every stream of every GPU">Per stream</button></div>
+              <label id="fold-toggle" class="fold-toggle hidden" title="One track per GPU for the streams that run only CUDA graph kernels"><input id="fold-graph-streams" type="checkbox" checked /> Fold CUDA graph streams</label>
               <label class="workspace-picker">Workspace <select id="workspace-select" aria-label="Workspace"></select></label>
               <button id="new-workspace" class="button button-subtle" type="button" title="Create an empty workspace">New</button>
               <label class="search-box"><span aria-hidden="true">⌕</span><input id="kernel-search" type="search" placeholder="Find kernel" aria-label="Find kernel" /></label>
@@ -160,15 +161,27 @@ interface KernelLane {
 }
 // Reserved stream id for the per-device track that merges every stream.
 const ALL_STREAMS = -1;
-// Folded CUDA graph side streams of launch stream L share track id -2 - L, after L.
-let foldGraphSides = true;
+// Folded graph-only streams share the GRAPH_STREAMS track, after every other track.
+const GRAPH_STREAMS = Number.MIN_SAFE_INTEGER;
+let foldGraphStreams = true;
+// Per device: the streams folded into GRAPH_STREAMS.
+let graphTrackMembers = new Map<number, Set<number>>();
 function trackOf(stage: Stage, streamId: number): number {
-  const launch = foldGraphSides ? stage.graphSideOf[streamId] : undefined;
-  return launch === undefined ? streamId : -2 - launch;
+  return foldGraphStreams && graphTrackMembers.get(stage.deviceId)?.has(streamId)
+    ? GRAPH_STREAMS : streamId;
 }
 function trackIds(stage: Stage): number[] {
-  const order = (id: number) => id < 0 ? -1.5 - id : id; // -2 - L sorts at L + 0.5
+  const order = (id: number) => id === GRAPH_STREAMS ? Infinity : id;
   return [...new Set(stage.streamIds.map((id) => trackOf(stage, id)))].sort((a, b) => order(a) - order(b));
+}
+// Per GPU shows one All streams track per GPU; Per stream shows every track.
+// A GPU in expandedDevices shows its streams inside the Per GPU view.
+let perGpu = false;
+let expandedDevices = new Set<number>();
+// Per GPU is the default when Per stream would hold more tracks than this.
+const PER_GPU_TRACK_THRESHOLD = 8;
+function gpuPanel(deviceId: number): string {
+  return `gpu:${deviceId}`;
 }
 interface StreamLayout {
   deviceId: number;
@@ -502,9 +515,9 @@ function loadTrace(data: TraceData): void {
   selected = null;
   tooltip.classList.add("hidden");
   setSelection(null);
-  element<HTMLElement>("#fold-toggle").classList.toggle("hidden",
-    !data.stages.some((stage) => Object.keys(stage.graphSideOf).length));
   buildLanes();
+  element<HTMLElement>("#fold-toggle").classList.toggle("hidden",
+    !data.stages.some((stage) => stage.graphOnlyStreams.length));
   layoutsByPanel = new Map();
   kernelColors = new Map();
   refreshKernelColors();
@@ -514,6 +527,9 @@ function loadTrace(data: TraceData): void {
     collapsedStreams.add(`${stage.deviceId}|${streamKey(stage.deviceId, ALL_STREAMS)}`);
   }
   computeLayouts();
+  expandedDevices = new Set();
+  perGpu = data.stages.reduce((sum, stage) => sum + trackIds(stage).length, 0) >
+    PER_GPU_TRACK_THRESHOLD;
   viewStartMs = 0;
   viewEndMs = data.durationMs;
   selected = null;
@@ -541,9 +557,12 @@ function loadTrace(data: TraceData): void {
   toast.classList.add("hidden");
 }
 
-// Rebuilt when folding graph side streams moves kernels between tracks.
+// Rebuilt when folding graph streams moves kernels between tracks.
 function buildLanes(): void {
   if (!trace) return;
+  graphTrackMembers = new Map(trace.stages.map((stage) => [
+    stage.deviceId, new Set(stage.graphOnlyStreams),
+  ]));
   kernelsByStream = new Map(trace.stages.map((stage) => [
     stage.deviceId,
     new Map(trackIds(stage).map((id) => [id, {
@@ -602,6 +621,8 @@ function computeLayouts(): void {
     const streams = [ALL_STREAMS, ...trackIds(stage)]
       .map((streamId) => ({ deviceId: stage.deviceId, streamId }));
     layoutsByPanel.set(String(stage.deviceId), buildLayouts(String(stage.deviceId), streams));
+    const panel = gpuPanel(stage.deviceId);
+    layoutsByPanel.set(panel, buildLayouts(panel, [streams[0]]));
   }
   // A workspace has one row per device; within it, tracks keep ws.tracks
   // order, which the user can change by dragging.
@@ -877,10 +898,15 @@ function showStreamMenu(panel: string, event: MouseEvent): void {
 
 function streamName(streamId: number): string {
   if (streamId === ALL_STREAMS) return "All streams";
-  return streamId < 0 ? `S${-2 - streamId} side` : `S${streamId}`;
+  if (streamId === GRAPH_STREAMS) return "CUDA graphs";
+  return `S${streamId}`;
 }
 
 function trackLabel(panel: string, layout: StreamLayout): string {
+  if (layout.id === GRAPH_STREAMS) {
+    const count = graphTrackMembers.get(layout.deviceId)?.size ?? 0;
+    return `CUDA graphs · ${count} stream${count === 1 ? "" : "s"}`;
+  }
   return streamName(layout.id);
 }
 
@@ -1127,7 +1153,22 @@ function renderDeviceRow(stage: Stage, panel: string): void {
   sub.title = `${stage.kernelCount.toLocaleString()} kernels`;
 
   const keys = (layoutsByPanel.get(panel) ?? []).map((layout) => layout.key);
-  meta.append(top, sub, collapseAllButton(panel, keys));
+  meta.append(top, sub);
+  if (panel !== gpuPanel(deviceId)) meta.append(collapseAllButton(panel, keys));
+  if (perGpu && !isWorkspacePanel(panel)) {
+    const expanded = expandedDevices.has(deviceId);
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "stage-collapse";
+    toggle.textContent = expanded ? "Hide streams"
+      : `Show ${trackIds(stage).length} streams`;
+    toggle.addEventListener("click", () => {
+      if (expanded) expandedDevices.delete(deviceId);
+      else expandedDevices.add(deviceId);
+      renderRows();
+    });
+    meta.append(toggle);
+  }
 
   row.append(meta);
   appendTimeline(row, panel, `${stageLabels[deviceId]} GPU timeline`);
@@ -1155,13 +1196,17 @@ function renderDeviceRow(stage: Stage, panel: string): void {
 function renderRows(): void {
   if (!trace) return;
   rows.replaceChildren();
+  for (const button of Array.from(document.querySelectorAll<HTMLButtonElement>("#view-mode button"))) {
+    button.setAttribute("aria-pressed", String((button.dataset.mode === "gpu") === perGpu));
+  }
   renderWorkspacePicker();
   const ws = workspaces.find((item) => item.id === currentWorkspace);
   if (ws) renderWorkspaceBar(ws);
   for (const deviceId of stageOrder) {
     const stage = trace.stages.find((item) => item.deviceId === deviceId);
     if (!stage) continue;
-    const panel = ws ? workspacePanel(ws.id, deviceId) : String(deviceId);
+    const panel = ws ? workspacePanel(ws.id, deviceId)
+      : perGpu && !expandedDevices.has(deviceId) ? gpuPanel(deviceId) : String(deviceId);
     if (layoutsByPanel.has(panel)) renderDeviceRow(stage, panel);
   }
   requestDraw();
@@ -1963,8 +2008,16 @@ document.querySelectorAll<HTMLButtonElement>(
     renderBreakdown();
   });
 });
-element<HTMLInputElement>("#fold-graph-sides").addEventListener("change", (event) => {
-  foldGraphSides = (event.target as HTMLInputElement).checked;
+for (const button of Array.from(document.querySelectorAll<HTMLButtonElement>("#view-mode button"))) {
+  button.addEventListener("click", () => {
+    perGpu = button.dataset.mode === "gpu";
+    expandedDevices = new Set();
+    // The mode applies to the default view, so leave any workspace.
+    switchWorkspace(null);
+  });
+}
+element<HTMLInputElement>("#fold-graph-streams").addEventListener("change", (event) => {
+  foldGraphStreams = (event.target as HTMLInputElement).checked;
   buildLanes();
   relayout();
 });
